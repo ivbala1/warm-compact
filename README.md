@@ -1,41 +1,22 @@
 # warm-compact
 
-A mod for Claude Code that compacts a large idle session a few minutes before
-its prompt cache expires, so that coming back to it is cheap.
+A mod for Claude Code. When you leave a large session idle, it compacts the
+session a few minutes before the one-hour prompt cache expires. Your next
+message then starts from a short summary instead of writing the whole
+conversation to the cache again at twice the input price.
 
-## Why not the built-in idle compaction
+![Context size while a session is idle. It stays at 207k tokens until minute 52, when warm-compact compacts it to 20k tokens. The prompt cache expires at minute 60: without compaction, the next message caches 207k tokens again at twice the input price. Below is the line the mod writes in the session: compacted at 19:43 after 52 min idle, 207k tokens to 20k, 99% of the summary input read from cache, summary saved to a file.](assets/timeline.png)
 
-Claude Code 2.1.290 and later has its own `idleCompaction`. The mod differs:
-
-- **Works in the desktop app.** The built-in one runs only in a terminal; in
-  the Code tab of the Claude desktop app it never fired for us in a month.
-- **A summary made for coming back.** The note keeps the goal, the next step,
-  rejected options, exact paths, commands and numbers (see [The summary](#the-summary)).
-- **Each summary saved to a file**, so you can check what was kept or hand it
-  to another session.
-- **No compaction while the usage limit is used up**, and none after the
-  computer slept, when the cache is already cold.
-- **Under your control.** `/warm-compact now`, `off` and `on` per session, the
-  idle time and size threshold in settings, and a journal of every decision.
-
-Claude Code keeps a one-hour prompt cache. If you return to a large session
-after more than an hour, the whole context is written to the cache again at
-twice the input price, while reading it from a warm cache costs 0.1. The mod
-compacts a large idle session while the cache is still warm: the summary reads
-the conversation from the cache, and your next return starts from a small
-context.
-
-The mod assumes the one-hour cache of a Claude subscription. Where the cache
-lives five minutes (some API key, Bedrock or Vertex setups), the summary would
-read a cold context and cost more than doing nothing: do not install it there.
-
-It works in sessions that are drawn somewhere: the Code tab of the Claude
-desktop app, an interactive terminal session, a connected client, or a session
-run by the Remote Control server (`claude remote-control`), which lists no
-surface but is driven from the app or the phone. Headless runs (`claude -p`,
-SDK scripts, bots without a surface) are never touched.
+The numbers are from one real compaction. Claude Code has a
+[built-in idle compaction](#compared-with-the-built-in-idle-compaction) too;
+the mod adds a summary written for continuing the work, a saved copy of each
+summary and control per session.
 
 ## Install
+
+The mod is for the one-hour prompt cache of a Claude subscription. With an API
+key, Bedrock or Vertex the cache lives five minutes by default, and there the
+mod would cost more than it saves: do not install it.
 
 In a terminal session:
 
@@ -46,6 +27,59 @@ In a terminal session:
 Answer `y` to add the marketplace and pick the user scope. New sessions get
 the mod on their own; in a session that is already open, send
 `/reload-plugins`, then `/warm-compact status` to see it loaded.
+
+## Compared with the built-in idle compaction
+
+Claude Code has its own `idleCompaction`, on by default: in the terminal since
+2.1.299, in VS Code and the Code tab of the desktop app since 2.1.314. It covers
+conversations of 200K tokens and more, and needs auto-compaction on. In the
+terminal it compacts after about 54 minutes; in VS Code and the desktop app it
+prepares a summary and uses it on your next message if the cache has expired.
+If that is all you need, you do not need this mod. What the mod does and the
+built-in one is not documented to do:
+
+- **A summary made for coming back.** The note keeps the goal, the next step,
+  rejected options, exact paths, commands and numbers (see [The summary](#the-summary)).
+- **Each summary saved to a file**, so you can check what was kept or hand it
+  to another session.
+- **Unanswered questions.** A question card left open does not keep the session
+  from being compacted: the mod removes it, keeps the question in the summary
+  and has it asked again.
+- **Under your control.** `/warm-compact now`, `off` and `on` per session, the
+  idle time and size threshold in settings (the built-in threshold does not go
+  below 100K), and a journal of every decision.
+- **Remote Control server sessions** (`claude remote-control`) are compacted
+  too; the built-in one is documented for the terminal, VS Code and the desktop
+  app.
+
+Both may be on. With the default settings the mod fires first, at 52 minutes,
+and leaves a context under the built-in threshold. If you want only this mod,
+set `"idleCompaction": false`; that also turns off the automatic summary when
+you resume an old session.
+
+## Why compact before the cache expires
+
+Claude Code keeps a one-hour prompt cache. If you return to a large session
+after more than an hour, the whole context is written to the cache again at
+twice the input price, while reading it from a warm cache costs 0.1. The mod
+compacts a large idle session while the cache is still warm: the summary reads
+the conversation from the cache, and your next return starts from a small
+context.
+
+The mod assumes the one-hour cache of a Claude subscription. Where the cache
+lives five minutes (the default with an API key, Bedrock or Vertex), the summary
+would read a cold context and cost more than doing nothing: do not install it
+there.
+
+It works in sessions that are drawn somewhere: the Code tab of the Claude
+desktop app, an interactive terminal session, a connected client, or a session
+run by the Remote Control server (`claude remote-control`), which lists no
+surface but is driven from the app or the phone. On macOS a session of the
+desktop app counts even before it is opened: one started by another session,
+or from the phone over the app's Remote Control; the mod finds the app's own
+record of that session. Headless runs (`claude -p`, SDK scripts, bots without
+a surface) are never touched, a `claude -p` started from a desktop session
+included (unless it resumes that same session without `--fork-session`).
 
 ## How it works
 
@@ -96,7 +130,11 @@ the mod on their own; in a session that is already open, send
   While another tool of the same turn still runs, the card stays, since ending
   the turn would stop that tool too. The question goes into the summary in
   full (header, options with their descriptions, one or several answers) as
-  an open question, and into a line in the session: answer it in a message.
+  an open question, and into a line in the session. Once the session is
+  compacted, the mod asks the model to put the question up again, so the card
+  is there when you come back; a message answers it too. That card stays up
+  until you answer it, even if the context is still over `minTokens`. If the
+  compaction fails or your message came first, nothing is asked again.
   To the model, the removed card reads as a tool call that did not complete.
   A card answered in time is left as it was, and so is a question another
   plugin asks.
@@ -186,12 +224,6 @@ transcript; the same one is kept once until a timer is armed again, and not
 twice in a row for a session. The expected exits are not recorded: a context
 under `minTokens`, the mod off in the session.
 
-## Built-in idle compaction
-
-Claude Code 2.1.290 and later has its own `idleCompaction` setting (about 54
-minutes, 200K tokens and more, documented for the terminal). In a terminal
-both may run. If you want only this mod, set `"idleCompaction": false`.
-
 ## Limits
 
 - The computer has to be awake and the app or terminal session open; the mod
@@ -200,23 +232,27 @@ both may run. If you want only this mod, set `"idleCompaction": false`.
   perfect: details not written into the note may be lost, as with any
   compaction.
 - A session is compacted only after some surface has shown it once, or when
-  it runs under the Remote Control server: a run that never drew is taken for
-  a headless one. Opening it at any moment
+  it runs under the Remote Control server, or the macOS desktop app keeps a
+  record of it: a run that never drew is taken for a headless one. Opening it
+  at any moment
   counts, and what was left while it was hidden catches up then: the timer
   for the time left, the watch on an open card. Opened after `idleMinutes`
   but before `cutoffMinutes`, it is compacted at once. A hidden session
   keeps the mark through a plugin reload, but not through a restart of the
   app or a new conversation in it: a timer armed before the restart still
-  fires, but later turns arm nothing until you open the session again.
+  fires, but later turns arm nothing until you open the session again
+  (a session of the macOS desktop app is found by its record at the next turn).
   A plugin reload forgets the last request of a session never shown: opened
   after the reload, it is compacted only after its next turn.
 - Only a question card of the main loop is removed, not one a subagent asks.
   A plugin reload while a card is open drops its watch: that card waits for
-  your answer, as it did before 0.3.1.
+  your answer, as it did before 0.3.1. Since 0.3.3 this holds for a desktop
+  session not opened yet too: a card in a side session you never looked at is
+  removed and its question kept in the summary.
 
 ## Development
 
-Tested on Claude Code 2.1.308 through 2.1.325.
+Tested on Claude Code 2.1.308 through 2.1.358.
 
 ```
 claude plugin validate --strict .

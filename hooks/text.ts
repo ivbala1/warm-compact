@@ -86,7 +86,8 @@ const MESSAGES = {
     manyAnswers: 'several answers allowed',
     optionsWord: 'options',
     cardNotice: 'warm-compact: a question card waits for an answer; if it is not answered by {time}, it is removed and the session compacted while the cache is warm.',
-    cardRemoved: 'warm-compact: the question waited {idle} min without an answer; the card was removed to compact the session while the cache is warm. Answer it in a message: {question}',
+    cardRemoved: 'warm-compact: the question waited {idle} min without an answer; the card was removed to compact the session while the cache is warm. If the compaction succeeds, the card comes back; a message answers it too: {question}',
+    askAgain: 'This mod removed the question card to compact the session: nobody answered it in that time, and nobody declined it. If the question in the summary is still open, ask it again now with AskUserQuestion and the same options. Start no other work until it is answered.',
     cardPending: 'Waiting on a question card: removed at {time} if unanswered, then compacted.',
   },
   ru: {
@@ -130,7 +131,8 @@ const MESSAGES = {
     manyAnswers: 'можно несколько ответов',
     optionsWord: 'варианты',
     cardNotice: 'warm-compact: карточка с вопросом ждёт ответа; если не ответить до {time}, она будет снята, а сессия сжата, пока кэш тёплый.',
-    cardRemoved: 'warm-compact: вопрос ждал ответа {idle} мин; карточка снята, чтобы сжать сессию, пока кэш тёплый. Ответьте на него сообщением: {question}',
+    cardRemoved: 'warm-compact: вопрос ждал ответа {idle} мин; карточка снята, чтобы сжать сессию, пока кэш тёплый. Если сжатие удастся, карточка вернётся; ответить можно и сообщением: {question}',
+    askAgain: 'Карточку с вопросом снял этот мод, чтобы сжать сессию: за это время на неё не ответили, отказа не было. Если вопрос из сводки ещё открыт, задай его сейчас снова карточкой AskUserQuestion с теми же вариантами. Другой работы до ответа не начинай.',
     cardPending: 'Ждёт ответа на карточку с вопросом: без ответа она будет снята в {time}, затем сессия сжата.',
   },
 } as const;

@@ -7,7 +7,7 @@ import { cachePercent, clockTime, instructions, questionLine, questionNote, sett
 // mod compacts it while the cache is still warm, so the summary reads the
 // conversation at the cache price and the next return starts small.
 
-const VERSION = '0.3.2';
+const VERSION = '0.3.4';
 const ARMED = { plugin: 'warm-compact', key: 'armed' } as const;
 const DRAWN = { plugin: 'warm-compact', key: 'drawn' } as const;
 const REQUEST = { plugin: 'warm-compact', key: 'request' } as const;
@@ -130,6 +130,10 @@ const unwatched = new Map<string, unknown>();
 // The questions of the cards removed, for the summary: kept until a compaction
 // that carried them succeeds, a model request moves the conversation on, or the session ends.
 let openQuestion: string | undefined;
+// The turn that puts a removed card up again, until that card is answered: it
+// stays up however long it waits. A context still over minTokens after the
+// compaction would otherwise lose and get the card back every hour.
+let askingTurn: string | undefined;
 
 function disarm() {
   generation += 1;
@@ -209,8 +213,36 @@ async function hasMark($: EngineInterface) {
  */
 async function lookDrawn($: EngineInterface) {
   if (drawn) return;
-  if ((await $.session.surfaces()).length === 0 && !(await isBridge($))) return;
+  if ((await $.session.surfaces()).length === 0 && !(await isBridge($)) && !(await isAppSession($))) return;
   await markDrawn($);
+}
+
+/**
+ * Whether the Claude desktop app (macOS) keeps a record of this very session: a
+ * side session not opened yet, or one started from the phone over the app's Remote
+ * Control, lists no surface, yet the person comes back to it. A `claude -p` run from
+ * the app session's shell inherits CLAUDE_CODE_HOST_SESSION_ID too, but the record
+ * it names holds the app session's id, not its own. Any failure reads as no.
+ */
+async function isAppSession($: EngineInterface) {
+  try {
+    const host = await $.env.get('CLAUDE_CODE_HOST_SESSION_ID');
+    const dir = await $.env.get('HOME');
+    if (!host || !/^local_[0-9a-f-]+$/.test(host) || !dir) return false;
+    const sessionId = await $.session.id();
+    const root = `${dir.replace(/\/+$/, '')}/Library/Application Support/Claude/claude-code-sessions`;
+    for (const account of await $.fs.list(root)) {
+      if (account.kind !== 'dir') continue;
+      for (const org of await $.fs.list(`${root}/${account.name}`)) {
+        if (org.kind !== 'dir') continue;
+        const path = `${root}/${account.name}/${org.name}/${host}.json`;
+        if (!(await $.fs.exists(path))) continue;
+        const record = JSON.parse(String(await $.fs.read(path)));
+        return record?.cliSessionId === sessionId || record?.lastAssistantCliSessionId === sessionId;
+      }
+    }
+  } catch {}
+  return false;
 }
 
 /** Whether the session runs under the Remote Control server (`claude remote-control`). */
@@ -379,7 +411,8 @@ async function finish($: EngineInterface, c: Compacting, result: SessionCompactR
   const now = await $.clock.now();
   if (result && result.skip === undefined) {
     // The summary holds the open questions now.
-    if (c.question !== undefined && openQuestion === c.question) openQuestion = undefined;
+    const open = c.question !== undefined && openQuestion === c.question;
+    if (open) openQuestion = undefined;
     const share = cachePercent(result.usage);
     const before = result.tokensBefore ?? c.tokensBefore;
     const file = await saveSummary($, c, now, result);
@@ -395,6 +428,9 @@ async function finish($: EngineInterface, c: Compacting, result: SessionCompactR
     const cache = share === undefined ? '' : say('cacheShare', { pct: share });
     const saved = file ? say('summarySaved', { file }) : '';
     await record($, e, say('compacted', { time: clockTime(now), idle: c.idleMinutes, before: tokens(before), after: tokens(result.tokensAfter), cache }) + saved);
+    // The card is gone, and the session would wait in silence: the model puts it up again. Not awaited: an SDK
+    // session is inside the /compact turn here, and the prompt enters after it. A /clear meanwhile drops it.
+    if (open && (await $.session.id()) === c.sessionId) void $.prompt.submit({ text: say('askAgain') }).catch(err => void quiet($, `card: not put up again: ${errorText(err)}`));
   } else if (result) {
     await record($, entry(c, now, 'skipped', `vetoed: ${result.skip}`), say('vetoed', { reason: result.skip }));
   } else {
@@ -575,7 +611,7 @@ function watchTurn($: EngineInterface, turnId: string) {
 async function watchCard($: EngineInterface, id: string, questions: unknown, still: () => boolean = () => true): Promise<Watch | undefined> {
   const turnId = currentTurn;
   const since = lastRequestAt;
-  if (!working || turnId === undefined || since === undefined) return undefined;
+  if (!working || turnId === undefined || turnId === askingTurn || since === undefined) return undefined;
   await lookDrawn($);
   if (!drawn) return undefined;
   // Where no timer would be due (off, a small context) the card waits as it did.
@@ -981,6 +1017,8 @@ export const register: Register = (on, options) => {
         return { drop: `warm-compact: ${String((err as Error)?.message ?? err)}` };
       }
     }
+    // The person wrote while the summary is written: their message runs next, in place of the question.
+    if (compacting && ['composer', 'sdk', 'bridge'].includes(e.origin.kind)) openQuestion = undefined;
     return next(e);
   });
 
@@ -1014,6 +1052,7 @@ export const register: Register = (on, options) => {
       disarm();
       working = true;
       currentTurn = e.turnId;
+      askingTurn = e.text.includes(say('askAgain')) ? e.turnId : undefined;
       try {
         watchTurn($, e.turnId);
       } catch {}
@@ -1083,6 +1122,8 @@ export const register: Register = (on, options) => {
       unwatched.delete(id);
       // Watched when it went up or when a client joined: the watch lets it go.
       dropCard(id);
+      // Answered, the turn works on: its next card is watched as any other.
+      if (card) askingTurn = undefined;
     }
   });
 

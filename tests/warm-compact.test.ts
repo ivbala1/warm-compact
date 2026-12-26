@@ -21,6 +21,8 @@ type World = {
   pending?: string;
   env?: Record<string, string>;
   failWrite?: boolean;
+  // Files a read sees: the desktop app's session records, by absolute path.
+  disk?: Record<string, string>;
   hangWrite?: boolean;
   messages?: unknown;
   // $.state as a reload finds it: what the session wrote before the module was loaded.
@@ -30,6 +32,7 @@ type World = {
   // The plugin store as a new process finds it: what the last process of the session kept.
   store?: Record<string, unknown>;
   failAbort?: boolean;
+  failSubmit?: boolean;
   // Run as the engine ends the turn: a /clear at that moment, say.
   onAbort?: () => void;
   sessionId?: string;
@@ -99,6 +102,24 @@ function fixture(on: On, initial: Partial<World> = {}) {
     files.set(e.path, e.text);
     return { value: undefined };
   });
+  // A directory lists what lies right under it on `disk`; a read of a file not there rejects.
+  const disk = initial.disk ?? {};
+  on('fs.list', ($, e) => {
+    const prefix = `${e.path}/`;
+    const names = new Map<string, boolean>();
+    for (const path of Object.keys(disk)) {
+      if (!path.startsWith(prefix)) continue;
+      const [name, ...rest] = path.slice(prefix.length).split('/');
+      names.set(name!, rest.length > 0);
+    }
+    if (names.size === 0) throw new Error(`ENOENT: ${e.path}`);
+    return { value: [...names].map(([name, dir]) => ({ name, kind: dir ? 'dir' : 'file', size: 0, mtimeMs: 0, isLink: false })) } as never;
+  });
+  on('fs.exists', ($, e) => ({ value: e.path in disk }));
+  on('fs.read', ($, e) => {
+    if (!(e.path in disk)) throw new Error(`ENOENT: ${e.path}`);
+    return { value: disk[e.path]! } as never;
+  });
   on('session.id', async () => {
     await held('session.id');
     return { value: world.sessionId ?? 'test-session' };
@@ -125,6 +146,13 @@ function fixture(on: On, initial: Partial<World> = {}) {
     const usage = world.stepTokens === undefined ? null : { input_tokens: 10, cache_read_input_tokens: world.stepTokens - 10, cache_creation_input_tokens: 0, output_tokens: 100, model: 'test' };
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: usage as never };
   });
+  // Every prompt that entered: the person's own, and the mod's.
+  const submits: string[] = [];
+  on('prompt.submit', ($, e) => {
+    if (world.failSubmit) throw new Error('the session was stopped');
+    submits.push(e.text);
+    return { text: e.text };
+  });
   // The instructions of every compaction that ran, as they reached it.
   const compactions: (string | undefined)[] = [];
   on('session.compact', ($, e) => {
@@ -147,7 +175,7 @@ function fixture(on: On, initial: Partial<World> = {}) {
     }
     return { text: '' };
   });
-  return { clock, world, logs, commands, direct, store, files, state, toasts, aborts, open, compactions };
+  return { clock, world, logs, commands, direct, store, files, state, toasts, aborts, open, compactions, submits };
 }
 
 const SUMMARY = [{ role: 'user', text: 'summary', toolUses: [] }, { role: 'assistant', text: 'kept', toolUses: [] }] as never;
@@ -176,6 +204,8 @@ const SHIP_QUOTED = '"Ship it today?" (Yes / No)';
 const FULL = 'Library: "Which date library should we use?" (one answer), options: "date-fns" — Tree-shakes; "dayjs" — Smallest.';
 const RUNNER_FULL = 'Runner: "Which test runner?" (several answers allowed), options: "vitest" — Fast; "jest" — Known.';
 const SHIP_FULL = 'Ship: "Ship it today?" (one answer), options: "Yes" — Now; "No" — Wait.';
+// What the mod asks of the model once the session is compacted.
+const ASK_AGAIN = 'This mod removed the question card to compact the session: nobody answered it in that time, and nobody declined it. If the question in the summary is still open, ask it again now with AskUserQuestion and the same options. Start no other work until it is answered.';
 const ANSWERED: ToolCallResult = { result: { answers: { [QUESTION.question]: 'dayjs' } }, text: 'User answered: dayjs' };
 // What an open call resolved to when the engine aborted its turn (2.1.308).
 const ABORTED: ToolCallResult = { result: 'Error: Tool permission request aborted', text: 'Tool permission request aborted', isError: true };
@@ -335,6 +365,57 @@ test('another environment kind leaves a headless run alone', async ($, on) => {
   expect(f.commands).toEqual([]);
   expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['noted', 'arm: no surface has drawn the session']]);
 });
+
+const APP_SESSIONS = '/home/u/Library/Application Support/Claude/claude-code-sessions';
+const HOST = 'local_0a1b2c3d-0000-4000-8000-000000000001';
+const appRecord = (cliSessionId: string) => ({ [`${APP_SESSIONS}/acct/org/${HOST}.json`]: JSON.stringify({ sessionId: HOST, cliSessionId }) });
+
+test('a desktop session never shown (a side session, one started from the phone) is compacted', async ($, on) => {
+  const f = fixture(on, { surfaces: [], env: { CLAUDE_CODE_HOST_SESSION_ID: HOST }, disk: appRecord('test-session') });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await f.clock.advance(52 * MIN - 1);
+  expect(f.commands).toEqual([]);
+  await f.clock.advance(1);
+  expect(f.commands.length).toBe(1);
+  await compactTurn($, f);
+  expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['compacted', 'idle']]);
+});
+
+test('the record may lie under a second account or org, and name the session as its last answer', async ($, on) => {
+  const disk = {
+    [`${APP_SESSIONS}/acct/org/local_other.json`]: '{}',
+    [`${APP_SESSIONS}/acct2/org2/${HOST}.json`]: JSON.stringify({ cliSessionId: 'older-session', lastAssistantCliSessionId: 'test-session' }),
+  };
+  const f = fixture(on, { surfaces: [], env: { CLAUDE_CODE_HOST_SESSION_ID: HOST }, disk });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await f.clock.advance(52 * MIN);
+  expect(f.commands.length).toBe(1);
+});
+
+test('a claude -p run from a desktop session inherits its host id and is left alone', async ($, on) => {
+  const f = fixture(on, { surfaces: [], env: { CLAUDE_CODE_HOST_SESSION_ID: HOST }, disk: appRecord('parent-session') });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await f.clock.advance(120 * MIN);
+  expect(f.commands).toEqual([]);
+  expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['noted', 'arm: no surface has drawn the session']]);
+});
+
+for (const [name, disk] of [
+  ['no record', {}],
+  ['a broken record', { [`${APP_SESSIONS}/acct/org/${HOST}.json`]: '{not json' }],
+] as const) {
+  test(`a host id with ${name} leaves a headless run alone`, async ($, on) => {
+    const f = fixture(on, { surfaces: [], env: { CLAUDE_CODE_HOST_SESSION_ID: HOST }, disk });
+    await $.session.start(DESKTOP);
+    await turn($, f.clock);
+    await f.clock.advance(120 * MIN);
+    expect(f.commands).toEqual([]);
+    expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['noted', 'arm: no surface has drawn the session']]);
+  });
+}
 
 test('a headless run with a small context is not noted', async ($, on) => {
   const f = fixture(on, { surfaces: [], tokens: 150_000 });
@@ -1249,11 +1330,11 @@ test('status and now answer in Russian when configured', RU, async ($, on) => {
 });
 
 test('the desktop text command is answered locally', async ($, on) => {
-  fixture(on);
-  on('prompt.submit', ($, e) => ({ text: e.text }));
+  const f = fixture(on);
   await $.session.start(DESKTOP);
   const reply = await $.prompt.submit({ text: '/warm-compact status', origin: { kind: 'composer' } } as never);
-  expect((reply as { drop?: string }).drop).toContain('warm-compact 0.3.2');
+  expect((reply as { drop?: string }).drop).toContain('warm-compact 0.3.4');
+  expect(f.submits).toEqual([]);
 });
 
 test('a turn of the person before the queued /compact skips it and arms again', async ($, on) => {
@@ -1422,12 +1503,13 @@ test('no home and no config dir: no file, the compaction stands', async ($, on) 
 });
 
 test('Windows: USERPROFILE with a trailing backslash', async ($, on) => {
-  const f = fixture(on, { surfaces: ['terminal'], env: { HOME: '', USERPROFILE: 'C:\\Users\\u\\' } });
+  // No drive letter: a POSIX host refuses a path with backslashes left in it. A Windows host adds its own.
+  const f = fixture(on, { surfaces: ['terminal'], env: { HOME: '', USERPROFILE: '/home/u\\' } });
   await $.session.start(TERMINAL);
   await turn($, f.clock);
   await f.clock.advance(52 * MIN);
-  // The mock file system on a POSIX host resolves a Windows path against the working directory.
-  expect([...f.files.keys()][0]?.includes('C:\\Users\\u/.claude/plugins/data/warm-compact/summaries/')).toBe(true);
+  const [path = ''] = f.files.keys();
+  expect(path.replace(/\\/g, '/')).toMatch(/^([A-Z]:)?\/home\/u\/\.claude\/plugins\/data\/warm-compact\/summaries\//);
 });
 
 test('suggest levels: 400k suggests, 600k urges, then every 100k again', () => {
@@ -1512,7 +1594,7 @@ test('desktop: an unanswered card is removed at the idle time, and the compactio
   await f.clock.advance(1);
   expect(f.aborts).toEqual([turnId]);
   expect(await call).toEqual(ABORTED);
-  expect(f.logs.at(-1)).toBe(`warm-compact: the question waited 52 min without an answer; the card was removed to compact the session while the cache is warm. Answer it in a message: ${QUOTED}`);
+  expect(f.logs.at(-1)).toBe(`warm-compact: the question waited 52 min without an answer; the card was removed to compact the session while the cache is warm. If the compaction succeeds, the card comes back; a message answers it too: ${QUOTED}`);
   // The aborted turn ends as any other: its end arms the timer, already due.
   await ended($, turnId, 'aborted');
   await f.clock.settle();
@@ -1524,8 +1606,123 @@ test('desktop: an unanswered card is removed at the idle time, and the compactio
   expect(f.compactions[0]).toContain(`the user's next message may answer it: ${FULL}`);
   // The watch owned the long turn: no note that it did not end.
   expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['compacted', 'idle']]);
+  // The model is told to put the card up again, once.
+  expect(f.submits).toEqual([ASK_AGAIN]);
   await f.clock.advance(2 * HOUR);
   expect(f.aborts.length).toBe(1);
+  expect(f.submits.length).toBe(1);
+});
+
+test('the card put up again stays up, in a context still over the floor too', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  const { turnId } = await askInTurn($, f);
+  await f.clock.advance(52 * MIN);
+  await ended($, turnId, 'aborted');
+  await f.clock.settle();
+  await compactTurn($, f);
+  expect(f.submits).toEqual([ASK_AGAIN]);
+  // The summary, the tools and the rules together may read more than the floor.
+  f.world.tokens = 300_000;
+  const before = f.logs.length;
+  await $.turn.start({ turnId: 'again', text: `The warm-compact plugin sent a message: ${f.submits[0]}` });
+  for await (const _ of $.turn.step({ turnId: 'again', index: 0, model: 'test', messageCount: 1 })) { /* drain */ }
+  const call = ask($);
+  await f.clock.advance(5 * HOUR);
+  expect(f.logs.slice(before)).toEqual([]);
+  expect(f.aborts).toEqual([turnId]);
+  answer(f, ANSWERED);
+  expect(await call).toEqual(ANSWERED);
+  await ended($, 'again', 'answer');
+  // The next turn's card is watched as before.
+  const next = await askInTurn($, f);
+  await f.clock.advance(52 * MIN);
+  expect(f.aborts).toEqual([turnId, next.turnId]);
+});
+
+test('once the card put up again is answered, the next card of the same turn is watched as before', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  const { turnId } = await askInTurn($, f);
+  await f.clock.advance(52 * MIN);
+  await ended($, turnId, 'aborted');
+  await f.clock.settle();
+  await compactTurn($, f);
+  await $.turn.start({ turnId: 'again', text: f.submits[0]! });
+  for await (const _ of $.turn.step({ turnId: 'again', index: 0, model: 'test', messageCount: 1 })) { /* drain */ }
+  const call = ask($);
+  await f.clock.settle();
+  answer(f, ANSWERED);
+  expect(await call).toEqual(ANSWERED);
+  // The model works on in the same turn, the context grows, and another question comes up.
+  f.world.tokens = 300_000;
+  for await (const _ of $.turn.step({ turnId: 'again', index: 1, model: 'test', messageCount: 9 })) { /* drain */ }
+  void ask($, [SHIP]);
+  await f.clock.settle();
+  await f.clock.advance(52 * MIN);
+  expect(f.aborts).toEqual([turnId, 'again']);
+});
+
+test('a message of the person sent while the summary is written takes the place of the question', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  const { turnId } = await askInTurn($, f);
+  await f.clock.advance(52 * MIN);
+  await ended($, turnId, 'aborted');
+  await f.clock.settle();
+  await $.turn.start({ turnId: 'compact-turn', text: '' });
+  await $.prompt.submit({ text: 'dayjs', origin: { kind: 'bridge' }, turnId: 'compact-turn' } as never);
+  await $.session.compact({ trigger: 'manual', instructions: f.world.pending, messages: SUMMARY });
+  await f.clock.advance(0);
+  expect(stored(f).map(e => e.outcome)).toEqual(['compacted']);
+  expect(f.submits).toEqual(['dayjs']);
+});
+
+test('a notice of a background task while the summary is written leaves the question to be put up again', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  const { turnId } = await askInTurn($, f);
+  await f.clock.advance(52 * MIN);
+  await ended($, turnId, 'aborted');
+  await f.clock.settle();
+  await $.turn.start({ turnId: 'compact-turn', text: '' });
+  await $.prompt.submit({ text: 'a task finished', origin: { kind: 'task-notification' }, turnId: 'compact-turn' } as never);
+  await $.session.compact({ trigger: 'manual', instructions: f.world.pending, messages: SUMMARY });
+  await f.clock.advance(0);
+  expect(f.submits).toEqual(['a task finished', ASK_AGAIN]);
+});
+
+test('without a removed card nothing is asked again: a plain compaction, one by hand, a card answered in time', async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await f.clock.advance(52 * MIN);
+  await compactTurn($, f);
+  await command($, 'now');
+  await f.clock.advance(1000);
+  await compactTurn($, f);
+  f.world.tokens = 300_000;
+  const { turnId, call } = await askInTurn($, f);
+  answer(f, ANSWERED);
+  await call;
+  await ended($, turnId, 'answer');
+  await f.clock.advance(52 * MIN);
+  await compactTurn($, f);
+  expect(stored(f).map(e => e.outcome)).toEqual(['compacted', 'compacted', 'compacted']);
+  expect(f.submits).toEqual([]);
+});
+
+test('a refused request to ask again leaves the compaction and its line as they are, and is noted', async ($, on) => {
+  const f = fixture(on, { failSubmit: true });
+  await $.session.start(DESKTOP);
+  const { turnId } = await askInTurn($, f);
+  await f.clock.advance(52 * MIN);
+  await ended($, turnId, 'aborted');
+  await f.clock.settle();
+  await compactTurn($, f);
+  await f.clock.advance(0);
+  expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['compacted', 'idle'], ['noted', expect.stringMatching(/^card: not put up again: ./)]]);
+  expect(f.logs.at(-1)).toContain('compacted at');
 });
 
 test('a turn ended by removing its card gets no hint to compact: the mod compacts it at once', async ($, on) => {
@@ -1965,7 +2162,7 @@ test('several cards of one turn: one removal, every unanswered question in the l
   expect(f.aborts).toEqual([turnId]);
   expect(await date).toEqual(ABORTED);
   expect(await ship).toEqual(ABORTED);
-  expect(f.logs.at(-1)).toContain(`Answer it in a message: ${QUOTED}; ${SHIP_QUOTED}`);
+  expect(f.logs.at(-1)).toContain(`a message answers it too: ${QUOTED}; ${SHIP_QUOTED}`);
   expect(f.logs.at(-1)).not.toContain(RUNNER.question);
   await ended($, turnId, 'aborted');
   await f.clock.settle();
@@ -1994,11 +2191,12 @@ test('the card texts in Russian when configured', RU, async ($, on) => {
   expect(f.logs).toEqual([`warm-compact: карточка с вопросом ждёт ответа; если не ответить до ${due}, она будет снята, а сессия сжата, пока кэш тёплый.`]);
   expect((await command($, 'status')).text).toContain(`Ждёт ответа на карточку с вопросом: без ответа она будет снята в ${due}, затем сессия сжата.`);
   await f.clock.advance(52 * MIN);
-  expect(f.logs.at(-1)).toBe(`warm-compact: вопрос ждал ответа 52 мин; карточка снята, чтобы сжать сессию, пока кэш тёплый. Ответьте на него сообщением: ${QUOTED}`);
+  expect(f.logs.at(-1)).toBe(`warm-compact: вопрос ждал ответа 52 мин; карточка снята, чтобы сжать сессию, пока кэш тёплый. Если сжатие удастся, карточка вернётся; ответить можно и сообщением: ${QUOTED}`);
   await ended($, turnId, 'aborted');
   await f.clock.settle();
   await compactTurn($, f);
   expect(f.compactions[0]).toContain('следующее сообщение пользователя может быть ответом на него: Library: "Which date library should we use?" (один ответ), варианты: "date-fns" — Tree-shakes; "dayjs" — Smallest.');
+  expect(f.submits).toEqual(['Карточку с вопросом снял этот мод, чтобы сжать сессию: за это время на неё не ответили, отказа не было. Если вопрос из сводки ещё открыт, задай его сейчас снова карточкой AskUserQuestion с теми же вариантами. Другой работы до ответа не начинай.']);
 });
 
 test('the session line: each question with its option labels, on one line, a long one cut', () => {
@@ -2040,11 +2238,13 @@ test('terminal: the direct call carries the removed question, and the next compa
   expect(f.direct.length).toBe(1);
   expect(f.direct[0]).toContain(FULL);
   expect(stored(f)[0]?.outcome).toBe('compacted');
+  expect(f.submits).toEqual([ASK_AGAIN]);
   // Compacted with it: the summary holds it now.
   await command($, 'now');
   await f.clock.advance(1000);
   expect(f.direct.length).toBe(2);
   expect(f.direct[1]).not.toContain(QUESTION.question);
+  expect(f.submits.length).toBe(1);
 });
 
 test('a turn the engine would not end leaves the card up, noted, its question out of the next note', async ($, on) => {
@@ -2076,6 +2276,7 @@ test('a vetoed /compact keeps the question for the next compaction, and one that
   await compactTurn($, f);
   expect(stored(f).map(e => e.reason)).toEqual(['vetoed: late: the cache went cold while waiting', 'arm: no request of the main loop seen since the module loaded']);
   expect(f.compactions).toEqual([]);
+  expect(f.submits).toEqual([]);
   // By hand: the summary still gets the question.
   await command($, 'now');
   await f.clock.advance(1000);
@@ -2102,6 +2303,7 @@ test('a compaction skipped for a limit used up after the removal keeps the quest
   await f.clock.settle();
   expect(stored(f).map(e => [e.outcome, e.reason])).toEqual([['skipped', 'limited']]);
   expect(f.commands).toEqual([]);
+  expect(f.submits).toEqual([]);
   // After the reset, by hand: the summary still gets the question.
   await f.clock.advance(70 * MIN);
   await command($, 'now');
@@ -2130,6 +2332,7 @@ test('a failed compaction keeps the question for the next one, and one that comp
   await f.clock.settle();
   expect(stored(f).map(e => e.outcome)).toEqual(['failed']);
   expect(f.compactions).toEqual([]);
+  expect(f.submits).toEqual([]);
   // By hand: the summary still gets the question.
   await command($, 'now');
   await f.clock.advance(1000);
@@ -2159,4 +2362,20 @@ test('a model request drops the question: the conversation moved on', async ($, 
   await compactTurn($, f);
   expect(f.compactions.length).toBe(1);
   expect(f.compactions[0]).not.toContain(QUESTION.question);
+  // The person's message may have answered it: nothing is asked again.
+  expect(f.submits).toEqual([]);
+});
+
+test('a /clear while the summary is saved: nothing is asked in the next conversation', async ($, on) => {
+  const f = fixture(on, { surfaces: ['terminal'], hangWrite: true });
+  await $.session.start(TERMINAL);
+  const { turnId } = await askInTurn($, f);
+  await f.clock.advance(52 * MIN);
+  await ended($, turnId, 'aborted');
+  await f.clock.settle();
+  expect(f.compactions.length).toBe(1);
+  f.world.sessionId = 'next-session';
+  await f.clock.advance(5000);
+  expect(stored(f).map(e => e.outcome)).toEqual(['compacted']);
+  expect(f.submits).toEqual([]);
 });
