@@ -15,7 +15,7 @@ export type Config = {
 
 const DEFAULT_IDLE = 52;
 const DEFAULT_CUTOFF = 57;
-const DEFAULT_MIN_TOKENS = 200_000;
+const DEFAULT_MIN_TOKENS = 125_000;
 const DEFAULT_SUGGEST_TOKENS = 400_000;
 const DEFAULT_URGE_TOKENS = 600_000;
 const MAX_IDLE = 58;
@@ -55,7 +55,9 @@ const MESSAGES = {
     working: 'A turn is running: the timer is armed when it ends.',
     compactingNow: 'Compacting now.',
     notArmed: 'Not armed: {why}.',
-    noRequest: 'no model request since the mod loaded',
+    noRequest: 'no model request since the mod loaded or the last compaction attempt',
+    notShown: 'the session has not been shown anywhere yet',
+    pauseOver: 'nothing more to do in this pause, the end of the next turn arms it again',
     small: 'the context is {tokens} tokens, under {min}',
     offHere: 'off in this session',
     recent: 'Recent in this session:',
@@ -71,6 +73,9 @@ const MESSAGES = {
     skipSmall: 'warm-compact: not compacted, the context is {tokens} tokens, under {min}.',
     skipAgents: 'warm-compact: not compacted, {n} agent(s) still running.',
     skipLimited: 'warm-compact: not compacted, the {kind} usage limit is used up and has not reset yet.',
+    skipTurn: 'warm-compact: not compacted, another turn started first.',
+    skipTurnRearm: ' The timer starts again when it ends.',
+    skipTurnQuestion: ' The model may not ask the removed question again: a message answers it.',
     vetoed: 'warm-compact: compaction skipped: {reason}.',
     failed: 'warm-compact: compaction failed: {reason}.',
     suggest: 'warm-compact: the context is {tokens} tokens, and every request reads all of it again. At a pause in the work, consider /compact.',
@@ -100,7 +105,9 @@ const MESSAGES = {
     working: 'Идёт ход: таймер взведётся по его окончании.',
     compactingNow: 'Идёт сжатие.',
     notArmed: 'Не взведён: {why}.',
-    noRequest: 'с загрузки мода не было запросов к модели',
+    noRequest: 'с загрузки мода или последней попытки сжатия не было запросов к модели',
+    notShown: 'сессию ещё нигде не открывали',
+    pauseOver: 'в этой паузе мод своё сделал, взведётся в конце следующего хода',
     small: 'контекст {tokens} токенов, меньше {min}',
     offHere: 'выключен в этой сессии',
     recent: 'Последнее в этой сессии:',
@@ -116,6 +123,9 @@ const MESSAGES = {
     skipSmall: 'warm-compact: не сжато, контекст {tokens} токенов, меньше {min}.',
     skipAgents: 'warm-compact: не сжато, ещё работают агенты: {n}.',
     skipLimited: 'warm-compact: не сжато, лимит {kind} исчерпан и ещё не сброшен.',
+    skipTurn: 'warm-compact: не сжато, раньше начался новый ход.',
+    skipTurnRearm: ' Таймер взведётся по его окончании.',
+    skipTurnQuestion: ' Снятый вопрос может не вернуться сам: ответить можно сообщением.',
     vetoed: 'warm-compact: сжатие пропущено: {reason}.',
     failed: 'warm-compact: сжатие не удалось: {reason}.',
     suggest: 'warm-compact: контекст {tokens} токенов, и каждый запрос перечитывает его целиком. На паузе в работе стоит подумать о /compact.',

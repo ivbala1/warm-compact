@@ -7,7 +7,7 @@ import { cachePercent, clockTime, instructions, questionLine, questionNote, sett
 // mod compacts it while the cache is still warm, so the summary reads the
 // conversation at the cache price and the next return starts small.
 
-const VERSION = '0.3.4';
+const VERSION = '0.4.0';
 const ARMED = { plugin: 'warm-compact', key: 'armed' } as const;
 const DRAWN = { plugin: 'warm-compact', key: 'drawn' } as const;
 const REQUEST = { plugin: 'warm-compact', key: 'request' } as const;
@@ -25,6 +25,8 @@ const STALE_MS = 10 * 60_000;
 const GAP_TOKENS = 10_000;
 // A timer this late past its time is taken for lost, not for one slowed by a busy host.
 const LOST_MS = 2 * 60_000;
+// Why an attempt a newer turn got ahead of was dropped, as kept in the log.
+const TURN_FIRST = 'a turn ran first';
 
 // 'noted': a quiet exit that left the session without a timer, kept for diagnosis.
 type Outcome = 'compacted' | 'skipped' | 'failed' | 'noted';
@@ -432,7 +434,9 @@ async function finish($: EngineInterface, c: Compacting, result: SessionCompactR
     // session is inside the /compact turn here, and the prompt enters after it. A /clear meanwhile drops it.
     if (open && (await $.session.id()) === c.sessionId) void $.prompt.submit({ text: say('askAgain') }).catch(err => void quiet($, `card: not put up again: ${errorText(err)}`));
   } else if (result) {
-    await record($, entry(c, now, 'skipped', `vetoed: ${result.skip}`), say('vetoed', { reason: result.skip }));
+    // By hand nothing promises a timer: the mod may be off here, the context small.
+    const line = result.skip !== TURN_FIRST ? say('vetoed', { reason: result.skip }) : say('skipTurn') + (c.manual ? '' : say('skipTurnRearm')) + (c.question ? say('skipTurnQuestion') : '');
+    await record($, entry(c, now, 'skipped', `vetoed: ${result.skip}`), line);
   } else {
     const reason = (failure || 'no compaction seen').slice(0, 300);
     await record($, entry(c, now, 'failed', reason), say('failed', { reason }));
@@ -442,6 +446,11 @@ async function finish($: EngineInterface, c: Compacting, result: SessionCompactR
 /** The engine's refusal of the direct call in an SDK session (the desktop app). */
 export function isHeadlessRefusal(err: unknown) {
   return /headless|SDK session/i.test(String((err as Error)?.message ?? err));
+}
+
+/** The engine's refusal while a turn runs: one that a queued message started before the direct call got through. */
+export function isTurnInFlight(err: unknown) {
+  return /turn is in flight/i.test(errorText(err));
 }
 
 /** A rate-limit window that is used up and not known to have reset: until it does, requests are refused or billed as extra usage. */
@@ -474,6 +483,9 @@ async function fire($: EngineInterface, token: number, sessionId: string, since:
   // A skip ends this idle period; the state is cleared only while no newer timer owns it.
   const skip = async (reason: string, line: string, tokensBefore?: number) => {
     if (token === generation) {
+      // Not armed any more: /warm-compact status must not name a time already past.
+      dueAt = undefined;
+      armedSince = undefined;
       await forget($);
       // Nor does a reload arm again from the request: the skip stands until the next turn.
       await forgetRequest($);
@@ -563,6 +575,12 @@ async function fire($: EngineInterface, token: number, sessionId: string, since:
     const output = await $.command.run({ command: 'compact', args: note });
     await finish($, attempt, undefined, `/compact ran without compacting: ${output.text ?? '(no output)'}`);
   } catch (err) {
+    if (isTurnInFlight(err)) {
+      // Nothing failed: the session went on, and that turn's end arms the timer again.
+      attempt.overtaken ??= TURN_FIRST;
+      await finish($, attempt, { skip: attempt.overtaken });
+      return;
+    }
     await finish($, attempt, undefined, String((err as Error)?.message ?? err));
   }
 }
@@ -903,7 +921,11 @@ async function statusText($: EngineInterface) {
   } else if (lastRequestAt === undefined) armed = say('notArmed', { why: say('noRequest') });
   else {
     const { context } = await $.session.usage();
-    armed = say('notArmed', { why: say('small', { tokens: tokens(context.tokens), min: tokens(cfg.minTokens) }) });
+    const why =
+      (context.tokens ?? 0) < cfg.minTokens ? say('small', { tokens: tokens(context.tokens), min: tokens(cfg.minTokens) })
+      : !drawn ? say('notShown')
+      : say('pauseOver');
+    armed = say('notArmed', { why });
   }
   const lines = [say('status', { version: VERSION, state: say(off ? 'off' : 'on'), idle: cfg.idleMs / 60_000, cutoff: cfg.cutoffMs / 60_000, min: tokens(cfg.minTokens), armed })];
   const saved = await $.store.get(LOG_KEY);
@@ -1034,7 +1056,7 @@ export const register: Register = (on, options) => {
         if (drawn) void keepRequest($, now, false);
       }
       // The main loop is busy again: a /compact still queued has nothing to do.
-      if (compacting && !compacting.overtaken) compacting.overtaken = 'a turn ran first';
+      if (compacting && !compacting.overtaken) compacting.overtaken = TURN_FIRST;
       // The conversation moved on, the questions with it: the user may have answered them.
       openQuestion = undefined;
     }

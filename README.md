@@ -7,16 +7,30 @@ conversation to the cache again at twice the input price.
 
 ![Context size while a session is idle. It stays at 207k tokens until minute 52, when warm-compact compacts it to 20k tokens. The prompt cache expires at minute 60: without compaction, the next message caches 207k tokens again at twice the input price. Below is the line the mod writes in the session: compacted at 19:43 after 52 min idle, 207k tokens to 20k, 99% of the summary input read from cache, summary saved to a file.](assets/timeline.png)
 
-The numbers are from one real compaction. Claude Code has a
-[built-in idle compaction](#compared-with-the-built-in-idle-compaction) too;
-the mod adds a summary written for continuing the work, a saved copy of each
-summary and control per session.
+The summary itself is cheap: it reads the conversation from the warm cache, at a
+tenth of the input price. If you never come back to the session, it was made for
+nothing. The numbers are from one real compaction.
+
+## Do you need it?
+
+Claude Code already compacts idle sessions of 200K tokens and more on its own
+([`idleCompaction`](https://code.claude.com/docs/en/settings-reference#idlecompaction),
+in the terminal since 2.1.299, in VS Code and the desktop app since 2.1.314; it
+needs auto-compaction and the one-hour cache). **If you only want to save usage,
+that is enough.** For smaller sessions, or a model with a 200K window, lower its
+threshold with
+[`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`](https://code.claude.com/docs/en/settings-reference#change-the-idle-compaction-threshold).
+
+The mod is for you if:
+
+- **you want a summary you can work from and check**: it is written for
+  continuing the work, and each one is saved to a file;
+- **you leave question cards unanswered**: an open card does not keep the
+  session from being compacted, and once it is compacted the question is asked again;
+- **you run `claude remote-control`**, which the built-in one is not documented
+  to cover.
 
 ## Install
-
-The mod is for the one-hour prompt cache of a Claude subscription. With an API
-key, Bedrock or Vertex the cache lives five minutes by default, and there the
-mod would cost more than it saves: do not install it.
 
 In a terminal session:
 
@@ -28,137 +42,44 @@ Answer `y` to add the marketplace and pick the user scope. New sessions get
 the mod on their own; in a session that is already open, send
 `/reload-plugins`, then `/warm-compact status` to see it loaded.
 
-## Compared with the built-in idle compaction
+**You need the one-hour prompt cache.** A Claude subscription has it by default
+within the plan's usage. With an API key, Bedrock or another cloud provider the
+cache lives five minutes unless you set
+[`"promptCacheTtl": "1h"`](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself).
+The mod does not check this: on a five-minute cache it would cost more than it
+saves, so do not install it there.
 
-Claude Code has its own `idleCompaction`, on by default: in the terminal since
-2.1.299, in VS Code and the Code tab of the desktop app since 2.1.314. It covers
-conversations of 200K tokens and more, and needs auto-compaction on. In the
-terminal it compacts after about 54 minutes; in VS Code and the desktop app it
-prepares a summary and uses it on your next message if the cache has expired.
-If that is all you need, you do not need this mod. What the mod does and the
-built-in one is not documented to do:
+## What a summary looks like
 
-- **A summary made for coming back.** The note keeps the goal, the next step,
-  rejected options, exact paths, commands and numbers (see [The summary](#the-summary)).
-- **Each summary saved to a file**, so you can check what was kept or hand it
-  to another session.
-- **Unanswered questions.** A question card left open does not keep the session
-  from being compacted: the mod removes it, keeps the question in the summary
-  and has it asked again.
-- **Under your control.** `/warm-compact now`, `off` and `on` per session, the
-  idle time and size threshold in settings (the built-in threshold does not go
-  below 100K), and a journal of every decision.
-- **Remote Control server sessions** (`claude remote-control`) are compacted
-  too; the built-in one is documented for the terminal, VS Code and the desktop
-  app.
+An invented example, shortened. Real ones take 10-30 KB:
 
-Both may be on. With the default settings the mod fires first, at 52 minutes,
-and leaves a context under the built-in threshold. If you want only this mod,
-set `"idleCompaction": false`; that also turns off the automatic summary when
-you resume an old session.
+```markdown
+This compaction ran automatically at 14:52, after 52 minutes without a model
+request, before the one-hour prompt cache expired.
 
-## Why compact before the cache expires
+**Goal.** Move the invoice export from cron to a queue, no lost invoices.
 
-Claude Code keeps a one-hour prompt cache. If you return to a large session
-after more than an hour, the whole context is written to the cache again at
-twice the input price, while reading it from a warm cache costs 0.1. The mod
-compacts a large idle session while the cache is still warm: the summary reads
-the conversation from the cache, and your next return starts from a small
-context.
+**Done.** `src/export/worker.ts` reads the queue; 41 of 41 tests pass; commit
+`3f9c2ab` on branch `export-queue`, not pushed.
 
-The mod assumes the one-hour cache of a Claude subscription. Where the cache
-lives five minutes (the default with an API key, Bedrock or Vertex), the summary
-would read a cold context and cost more than doing nothing: do not install it
-there.
+**Next step.** Add the retry limit in `src/export/worker.ts:88`, then run
+`npm run test:export`.
 
-It works in sessions that are drawn somewhere: the Code tab of the Claude
-desktop app, an interactive terminal session, a connected client, or a session
-run by the Remote Control server (`claude remote-control`), which lists no
-surface but is driven from the app or the phone. On macOS a session of the
-desktop app counts even before it is opened: one started by another session,
-or from the phone over the app's Remote Control; the mod finds the app's own
-record of that session. Headless runs (`claude -p`, SDK scripts, bots without
-a surface) are never touched, a `claude -p` started from a desktop session
-included (unless it resumes that same session without `--fork-session`).
+**Decided by the user.** Three retries, then a message to the team: "a silent
+loss is worse than a noisy failure". Pushing was not approved yet.
 
-## How it works
+**Rejected.** A database table as the queue: two workers took the same row.
 
-- **The count starts at the last model request.** The mod measures time from
-  the start of the last model request of the main loop.
-- **Compaction.** After `idleMinutes` of silence, if the context is at least
-  `minTokens`, the session is compacted.
-- **Cold cache is skipped.** If the timer fires later than `cutoffMinutes`
-  after the last request (for example the computer was asleep), the cache is
-  already cold and the mod does nothing.
-- **A used-up limit is skipped.** While a usage-limit window stands at 100%
-  and has not reset, the mod does not compact, by hand or not: the summary
-  request would be refused until the reset, or billed as extra usage if that
-  is on. A session that waits for the reset is left as it is.
-- **Subagents.** While subagents run, the mod skips.
-- **Cancelling.** Any new turn, `/clear`, or a compaction done by someone else
-  cancels the timer.
-- **Reload.** A plugin reload arms the timer again for the time that is left.
-  The main loop's last request is kept in the session state too, so a reload
-  that lands as a turn ends (the desktop app reloads every session when any
-  plugin is installed, and holds the reload until the turn ends) still arms
-  from it.
-- **A growing context.** At the end of a turn the mod suggests compacting
-  once the context passes `suggestTokens` (one line in the session), and more
-  loudly past `urgeTokens` (a line and a toast), again every 100k tokens of
-  growth. It only suggests: when to compact is yours. A compaction starts the
-  count over; an app restart may show the current level once more. A turn
-  that ends past `idleMinutes` but before `cutoffMinutes` (a removed question
-  card, say) gets no hint: the mod compacts it at once.
-- **Restart.** The armed timer is kept in the plugin store too, so a new
-  process (the app restarted, the computer rebooted) arms it again while the
-  cache is warm; later than the cutoff it logs a skip
-  (`late: the process ended before the timer fired`) instead of nothing.
-- **Two ways to compact.** In the desktop app (an SDK session) the direct call
-  is refused, so the mod runs `/compact` as a queued command. In a terminal it
-  calls the compaction directly.
-- **Your message wins.** If a turn runs or someone else compacts before the
-  queued `/compact` starts, the mod drops its compaction: the cache is warm
-  again or the context is small already.
-- **A question left unanswered.** A question card (`AskUserQuestion`) keeps
-  the turn open until you answer it, so no turn end starts the count. When
-  the model puts one up, a line in the session shows the time it will be
-  removed; if it is still unanswered then, the mod removes it and compacts,
-  with the same checks as above. A card stays up at least 5 minutes: one that
-  appears late, behind a long tool of the same answer, is removed 5 minutes
-  after it appeared, or not watched at all when that leaves less than a minute
-  before `cutoffMinutes`, since the compaction must start before it.
-  While another tool of the same turn still runs, the card stays, since ending
-  the turn would stop that tool too. The question goes into the summary in
-  full (header, options with their descriptions, one or several answers) as
-  an open question, and into a line in the session. Once the session is
-  compacted, the mod asks the model to put the question up again, so the card
-  is there when you come back; a message answers it too. That card stays up
-  until you answer it, even if the context is still over `minTokens`. If the
-  compaction fails or your message came first, nothing is asked again.
-  To the model, the removed card reads as a tool call that did not complete.
-  A card answered in time is left as it was, and so is a question another
-  plugin asks.
+**Open question to the user.** "Keep the cron job for a week as a fallback?"
+Options: "Yes, one week"; "No, remove it now".
 
-### The summary
+**Not verified.** The behaviour when the queue is down.
+```
 
-The mod gives the summary its own instructions: write a note for continuing
-the work, with the goal, what is done, what is left and the next step, the
-files touched, decisions and permissions with their reasons, rejected options
-and why (briefly), the exact paths, file names, commands, commits, identifiers
-and numbers needed to continue and verify the work (not rounded, leaving out
-intermediate and repeated ones), open background work, what was not
-verified, and dates. Your `noteHint` is added to the end.
-
-Each summary the mod produces is also saved as a Markdown file under
-`~/.claude/plugins/data/warm-compact/summaries/` (or under
-`$CLAUDE_CONFIG_DIR` when it is set), named by time and session id. The log
-line names the file. Use it to check what the compaction kept, to add what it
-missed, or to hand the note to another session. The files stay on your
-machine with no time limit: the mod never deletes them. A summary takes
-10-30 KB, so even daily compactions add only some megabytes a year; delete
-old files by hand if you like. The first line of each file is an HTML comment
-with the session, time and sizes. If the file cannot be written within five
-seconds, the compaction stands and only the file is missing.
+The mod asks for exact paths, commands, commits and numbers, and for decisions
+with their reasons. Your own `noteHint` is added to the request. The files are
+in `~/.claude/plugins/data/warm-compact/summaries/`, stay on your machine and
+are never deleted by the mod ([more](docs/how-it-works.md#summary-files)).
 
 ## Commands
 
@@ -180,7 +101,7 @@ Set them with `/plugin configure warm-compact@warm-compact`, or in
 {
   "pluginConfigs": {
     "warm-compact@warm-compact": {
-      "options": { "idleMinutes": 52, "cutoffMinutes": 57, "minTokens": 200000, "language": "en", "noteHint": "" }
+      "options": { "idleMinutes": 52, "cutoffMinutes": 57, "minTokens": 125000, "language": "en", "noteHint": "" }
     }
   }
 }
@@ -190,65 +111,51 @@ Set them with `/plugin configure warm-compact@warm-compact`, or in
 | --- | --- | --- |
 | `idleMinutes` | 52 | Minutes after the last model request before compaction; keep it a few minutes under the one-hour cache |
 | `cutoffMinutes` | 57 | A timer that fires later than this after the last request skips, because the cache is cold already |
-| `minTokens` | 200000 | Context size below which a cold re-read is cheap and the session is left as it is |
+| `minTokens` | 125000 | Context size below which a cold re-read is cheap and the session is left as it is |
 | `suggestTokens` | 400000 | Context size from which a finished turn suggests compacting, once |
 | `urgeTokens` | 600000 | Context size from which the suggestion is louder and comes again every 100k tokens |
 | `language` | `en` | `en` or `ru`: the mod's messages and its instructions to the summary |
 | `noteHint` | empty | Extra text added to the summary instructions, for example what else to keep |
 
-## Journal
+Before 0.4.0 `minTokens` was 200000 by default; set it to keep the old behaviour.
 
-The mod writes one line to the transcript for every decision (compacted or
-skipped, and why). It also keeps the last 500 records in the plugin store
-under the key `log`:
+## Compared with the built-in idle compaction
 
-```json
-{ "sessionId": "", "at": "", "outcome": "", "reason": "", "manual": false,
-  "idleMinutes": 0, "tokensBefore": 0, "tokensAfter": 0, "cacheShare": 0,
-  "summaryInput": 0, "summaryOutput": 0 }
-```
+| | Built-in | warm-compact |
+| --- | --- | --- |
+| Context size | from 200K; down to 100K with `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` | from 125K, adjustable to any size |
+| When, in a terminal | about 54 minutes after the last request | 52 minutes, adjustable |
+| When, in VS Code and the desktop app | prepares a summary, uses it on your next message only if the cache has expired | 52 minutes, whether you come back or not |
+| Summary | the usual one | written for continuing the work, saved to a file |
+| Open question card | not documented | removed, kept in the summary, asked again after the compaction |
+| Per session | not documented | `/warm-compact now`, `off`, `on` |
 
-A record with `outcome: "noted"` marks a quiet exit that left the session
-without a timer where one was expected: a turn of the main loop that started
-before the previous one ended, a turn that ended without arming the timer, a
-timer that found a turn or another compaction under way, a question card left
-up at its time (the cache was cold, a used-up limit, running agents, another
-tool of the turn still running, or the turn could not be ended). With a context of
-`minTokens` or more it also marks a turn end in a session no surface has drawn
-(a headless run, or a hidden session taken for one), a turn end with no model
-request seen since the module loaded, a reload that found no timer to pick
-up, and a timer that never fired (seen at the next turn: a plugin reload can
-drop it). A context that reads under `minTokens` while the last request read
-more is noted too. These go to the store alone, with no line in the
-transcript; the same one is kept once until a timer is armed again, and not
-twice in a row for a session. The expected exits are not recorded: a context
-under `minTokens`, the mod off in the session.
+The built-in one has a real advantage in VS Code and the desktop app: come back
+at minute 55 and your conversation is still whole. With the mod it is already a
+summary.
+
+Both may be on: the mod fires first and leaves a context under the built-in
+threshold. If you want only the mod, set `"idleCompaction": false`; that also
+turns off the automatic summary when you resume an old session.
 
 ## Limits
 
-- The computer has to be awake and the app or terminal session open; the mod
-  does not start a closed app.
-- The mod can only shorten the context, it does not make the summary
-  perfect: details not written into the note may be lost, as with any
-  compaction.
-- A session is compacted only after some surface has shown it once, or when
-  it runs under the Remote Control server, or the macOS desktop app keeps a
-  record of it: a run that never drew is taken for a headless one. Opening it
-  at any moment
-  counts, and what was left while it was hidden catches up then: the timer
-  for the time left, the watch on an open card. Opened after `idleMinutes`
-  but before `cutoffMinutes`, it is compacted at once. A hidden session
-  keeps the mark through a plugin reload, but not through a restart of the
-  app or a new conversation in it: a timer armed before the restart still
-  fires, but later turns arm nothing until you open the session again
-  (a session of the macOS desktop app is found by its record at the next turn).
-  A plugin reload forgets the last request of a session never shown: opened
-  after the reload, it is compacted only after its next turn.
-- Only a question card of the main loop is removed, not one a subagent asks.
-  A plugin reload while a card is open drops its watch: that card waits for
-  your answer, as it did before 0.3.1. Since 0.3.3 this holds for a desktop
-  session not opened yet too: a card in a side session you never looked at is
-  removed and its question kept in the summary.
+- The computer has to be awake and the app or terminal session open: the mod
+  does not start a closed app, and a timer that fires after the cache went cold
+  does nothing.
+- A summary is not perfect: details not written into it may be lost, as with
+  any compaction.
+- Headless runs (`claude -p`, SDK scripts, bots, other apps built on the SDK)
+  are left alone. A session counts once it has been shown somewhere; the
+  [details](docs/how-it-works.md#which-sessions-it-works-in) cover hidden
+  sessions, reloads and restarts.
+- While subagents run, the timer skips (`/warm-compact now` does not). While a
+  usage limit is used up, both do.
+- Only question cards of the main conversation are removed, not those of a
+  subagent.
+
+How the timer, reloads, question cards and the journal work:
+[docs/how-it-works.md](docs/how-it-works.md).
 
 ## Development
 

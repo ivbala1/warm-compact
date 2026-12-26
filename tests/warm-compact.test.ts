@@ -1,6 +1,6 @@
 import type { AgentInfo, On, SessionRateLimit, ToolCallResult } from 'claude-code';
 import { expect, mock, test, type Engine, type MockClock, type Plugin } from 'claude-code/testing';
-import { isHeadlessRefusal, suggestLevel } from '../hooks/register.ts';
+import { isHeadlessRefusal, isTurnInFlight, suggestLevel } from '../hooks/register.ts';
 import { clockTime, questionLine, questionNote, settings } from '../hooks/text.ts';
 
 const MIN = 60_000;
@@ -418,7 +418,7 @@ for (const [name, disk] of [
 }
 
 test('a headless run with a small context is not noted', async ($, on) => {
-  const f = fixture(on, { surfaces: [], tokens: 150_000 });
+  const f = fixture(on, { surfaces: [], tokens: 100_000 });
   await $.session.start(DESKTOP);
   await turn($, f.clock);
   await f.clock.advance(120 * MIN);
@@ -443,12 +443,21 @@ test('a note of another reason last in the log does not hold back a new one', as
 });
 
 test('a context under the floor is left alone', async ($, on) => {
-  const f = fixture(on, { tokens: 150_000, stepTokens: 150_000 });
+  const f = fixture(on, { tokens: 124_999, stepTokens: 124_999 });
   await $.session.start(DESKTOP);
   await turn($, f.clock);
   await f.clock.advance(120 * MIN);
   expect(f.commands).toEqual([]);
   expect(stored(f)).toEqual([]);
+});
+
+test('a context at the floor is compacted: the default covers a 200k window', async ($, on) => {
+  const f = fixture(on, { tokens: 125_000, stepTokens: 125_000 });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await f.clock.advance(52 * MIN);
+  await compactTurn($, f);
+  expect(stored(f).map(e => e.outcome)).toEqual(['compacted']);
 });
 
 test('the turn of the compaction itself is not noted for the large request before it', async ($, on) => {
@@ -461,20 +470,20 @@ test('the turn of the compaction itself is not noted for the large request befor
 });
 
 test('usage() a little under the last request is not noted', async ($, on) => {
-  const f = fixture(on, { tokens: 195_000, stepTokens: 201_000 });
+  const f = fixture(on, { tokens: 120_000, stepTokens: 126_000 });
   await $.session.start(DESKTOP);
   await turn($, f.clock);
   expect(stored(f)).toEqual([]);
 });
 
 test('a context that reads small after a large request is noted', async ($, on) => {
-  const f = fixture(on, { tokens: 150_000, stepTokens: 250_000 });
+  const f = fixture(on, { tokens: 100_000, stepTokens: 250_000 });
   await $.session.start(DESKTOP);
   await turn($, f.clock);
   await f.clock.advance(120 * MIN);
   expect(f.commands).toEqual([]);
   const log = stored(f);
-  expect(log.map(e => [e.outcome, e.reason])).toEqual([['noted', 'arm: the context reads 150000 tokens, the last request read 250000']]);
+  expect(log.map(e => [e.outcome, e.reason])).toEqual([['noted', 'arm: the context reads 100000 tokens, the last request read 250000']]);
   expect(log[0]?.tokensBefore).toBe(250_000);
 });
 
@@ -1333,7 +1342,7 @@ test('the desktop text command is answered locally', async ($, on) => {
   const f = fixture(on);
   await $.session.start(DESKTOP);
   const reply = await $.prompt.submit({ text: '/warm-compact status', origin: { kind: 'composer' } } as never);
-  expect((reply as { drop?: string }).drop).toContain('warm-compact 0.3.4');
+  expect((reply as { drop?: string }).drop).toContain('warm-compact 0.4.0');
   expect(f.submits).toEqual([]);
 });
 
@@ -1350,6 +1359,7 @@ test('a turn of the person before the queued /compact skips it and arms again', 
   expect(log.length).toBe(1);
   expect(log[0]?.outcome).toBe('skipped');
   expect(log[0]?.reason).toBe('vetoed: a turn ran first');
+  expect(f.logs.at(-1)).toBe('warm-compact: not compacted, another turn started first. The timer starts again when it ends.');
   expect(f.world.tokens).toBe(300_000);
   // The person's turn counts: a new idle period compacts in its turn.
   await f.clock.advance(52 * MIN);
@@ -1854,7 +1864,7 @@ test('a card answered in time is not removed, and the turn end arms as usual', a
 });
 
 test('a card in a context under the floor passes through', async ($, on) => {
-  const f = fixture(on, { tokens: 150_000 });
+  const f = fixture(on, { tokens: 100_000 });
   await $.session.start(DESKTOP);
   const { call } = await askInTurn($, f);
   await f.clock.advance(120 * MIN);
@@ -2087,7 +2097,7 @@ test('a context under the floor by the removal time keeps the card', async ($, o
   const f = fixture(on);
   await $.session.start(DESKTOP);
   const { call } = await askInTurn($, f);
-  f.world.tokens = 150_000;
+  f.world.tokens = 100_000;
   await f.clock.advance(52 * MIN);
   expect(f.aborts).toEqual([]);
   expect(stored(f)).toEqual([]);
@@ -2358,6 +2368,7 @@ test('a model request drops the question: the conversation moved on', async ($, 
   await turn($, f.clock);
   await compactTurn($, f);
   expect(stored(f).map(e => e.reason)).toEqual(['vetoed: a turn ran first']);
+  expect(f.logs.at(-1)).toContain('The model may not ask the removed question again: a message answers it.');
   await f.clock.advance(52 * MIN);
   await compactTurn($, f);
   expect(f.compactions.length).toBe(1);
@@ -2378,4 +2389,34 @@ test('a /clear while the summary is saved: nothing is asked in the next conversa
   await f.clock.advance(5000);
   expect(stored(f).map(e => e.outcome)).toEqual(['compacted']);
   expect(f.submits).toEqual([]);
+});
+
+test('the engine refusal while a turn runs is recognised, other errors are not', () => {
+  // The kit cannot make the direct call reject with these words; a real terminal session (2.1.358) was checked by hand.
+  expect(isTurnInFlight(new Error('warm-compact: $.session.compact: a turn is in flight; the conversation compacts between turns'))).toBe(true);
+  expect(isTurnInFlight(new Error('the summary request failed'))).toBe(false);
+});
+
+test('status after a skip does not say armed, and the next turn arms again', async ($, on) => {
+  const f = fixture(on, { agents: [{ id: 'a1', description: 'scan', type: 'Explore', status: 'running' } as AgentInfo] });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  expect((await command($, 'status')).text).toContain('Armed');
+  await f.clock.advance(53 * MIN);
+  const { text } = await command($, 'status');
+  expect(text).not.toContain('Armed');
+  expect(text).toContain('Not armed: nothing more to do in this pause, the end of the next turn arms it again.');
+  await turn($, f.clock);
+  expect((await command($, 'status')).text).toContain('Armed');
+});
+
+test('status of a session never shown says so, not that the context is small', async ($, on) => {
+  const f = fixture(on, { surfaces: [] });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  const { text } = await command($, 'status');
+  expect(text).toContain('Not armed: the session has not been shown anywhere yet.');
+  expect(text).not.toContain('under 125k');
+  f.world.tokens = 100_000;
+  expect((await command($, 'status')).text).toContain('the context is 100k tokens, under 125k');
 });
