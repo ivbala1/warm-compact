@@ -39,6 +39,11 @@ type World = {
   // The next read of each is held up this long: the computer slept, or something
   // happened meanwhile; what is read after it comes that much later.
   lag?: { 'session.id'?: number; 'agent.list'?: number; 'session.usage'?: number; 'state.set'?: number; 'store.set'?: number };
+  // The session's mark in the desktop app's list, and what the app makes of it at the
+  // end of the /compact turn. Unset, there is no such list (a terminal, Remote Control).
+  mark?: string;
+  markAfter?: string;
+  hangApp?: boolean;
   // With it, the held write is the next one that sets this key to a value, not the next write of all.
   lagKey?: string;
 };
@@ -165,6 +170,20 @@ function fixture(on: On, initial: Partial<World> = {}) {
     world.tokens = 20_000;
     return { messages: (world.messages ?? SUMMARY) as never, tokensBefore: before, tokensAfter: 15_000, usage: { input_tokens: 10, cache_read_input_tokens: 290_000, cache_creation_input_tokens: 9_990, output_tokens: 4_000 } };
   });
+  // The desktop app's own tools, answering as it does (20.10192.1).
+  const app: string[] = [];
+  on('mcp.call', async ($, e) => {
+    if (world.mark === undefined) throw new Error(`no connected MCP server ${e.server}`);
+    const { session_id, unread } = e.args as { session_id?: string; unread?: boolean };
+    if (session_id !== 'self') throw new Error('session_id is required.');
+    app.push(`${e.server}.${e.tool}`);
+    if (world.hangApp) await new Promise(() => {});
+    const answer = (text: string) => ({ value: { content: [{ type: 'text', text }], isError: false } });
+    if (e.tool === 'get_session') return answer(JSON.stringify({ sessionId: 'local_1', title: '"state": "unread"', fastMode: { state: 'off' }, state: world.mark }, null, 2));
+    if (unread !== false) throw new Error('the mod only ever marks as read');
+    if (world.mark === 'unread' || world.mark === 'needs_input') world.mark = 'idle';
+    return answer('Marked the session read.');
+  });
   // The /compact command waits until the test runs its turn (compactTurn).
   on('command.run', async ($, e) => {
     commands.push({ command: e.command, args: e.args });
@@ -175,7 +194,7 @@ function fixture(on: On, initial: Partial<World> = {}) {
     }
     return { text: '' };
   });
-  return { clock, world, logs, commands, direct, store, files, state, toasts, aborts, open, compactions, submits };
+  return { clock, world, logs, commands, direct, store, files, state, toasts, aborts, open, compactions, submits, app };
 }
 
 const SUMMARY = [{ role: 'user', text: 'summary', toolUses: [] }, { role: 'assistant', text: 'kept', toolUses: [] }] as never;
@@ -231,6 +250,7 @@ async function compactTurn($: Engine, f: Fixture) {
   await $.turn.complete({ turnId: 'compact-turn', answer: '', durationMs: 1, isAborted: false, reason: 'answer' });
   f.world.release?.();
   await f.clock.advance(0);
+  if (f.world.markAfter !== undefined) f.world.mark = f.world.markAfter;
 }
 
 // The person's /warm-compact, as the engine dispatches it.
@@ -297,7 +317,10 @@ test('desktop: compacts through /compact 52 minutes after the last request, not 
   expect(f.commands.length).toBe(1);
   await compactTurn($, f);
   expect(f.commands[0]?.command).toBe('compact');
-  expect(f.commands[0]?.args).toContain('ran automatically');
+  // The session shows a short line; the summarizer gets the instructions whole.
+  expect(f.commands[0]?.args).toBe(`warm-compact: automatic at ${clockTime(NOW + 52 * MIN)}, 52 min without a model request`);
+  expect(f.compactions[0]).toContain('ran automatically');
+  expect(f.compactions[0]).not.toContain('warm-compact:');
   expect(f.direct).toEqual([]);
   const log = stored(f);
   expect(log.length).toBe(1);
@@ -309,6 +332,93 @@ test('desktop: compacts through /compact 52 minutes after the last request, not 
   // The compaction's own turn does not arm the timer again.
   await f.clock.advance(120 * MIN);
   expect(f.commands.length).toBe(1);
+});
+
+const LOOK = 'ccd_session_mgmt.get_session';
+const MARK_READ = 'ccd_sidebar.set_unread';
+
+async function compactIdle($: Engine, f: Fixture) {
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await f.clock.advance(52 * MIN);
+  await compactTurn($, f);
+  expect(stored(f)[0]?.outcome).toBe('compacted');
+}
+
+test('the desktop list: a session already read does not wait for an answer again after the compaction', async ($, on) => {
+  const f = fixture(on, { mark: 'idle', markAfter: 'needs_input' });
+  await compactIdle($, f);
+  expect(f.world.mark).toBe('needs_input');
+  await f.clock.advance(2_000);
+  expect(f.world.mark).toBe('idle');
+  // Cleared once: a mark that comes later is somebody else's news.
+  f.world.mark = 'unread';
+  await f.clock.advance(MIN);
+  expect(f.world.mark).toBe('unread');
+  expect(f.app).toEqual([LOOK, LOOK, MARK_READ]);
+  expect(stored(f).map(e => `${e.outcome}: ${e.reason}`)).toEqual(['compacted: idle', 'noted: the app marked the session needs_input for /compact: Marked the session read.']);
+});
+
+test('the desktop list: a mark that comes late is cleared at the second look', async ($, on) => {
+  const f = fixture(on, { mark: 'idle', markAfter: 'idle' });
+  await compactIdle($, f);
+  await f.clock.advance(2_000);
+  f.world.mark = 'unread';
+  await f.clock.advance(8_000);
+  expect(f.world.mark).toBe('idle');
+});
+
+test('the desktop list: with the session on the screen nothing is marked', async ($, on) => {
+  const f = fixture(on, { mark: 'idle', markAfter: 'idle' });
+  await compactIdle($, f);
+  await f.clock.advance(MIN);
+  expect(f.app).toEqual([LOOK, LOOK, LOOK]);
+});
+
+for (const mark of ['unread', 'needs_input', 'working', 'failed']) {
+  test(`the desktop list: a session marked ${mark} before the compaction is only looked at`, async ($, on) => {
+    // On the screen too, where the app does not mark it again by itself.
+    const f = fixture(on, { mark, markAfter: mark });
+    await compactIdle($, f);
+    await f.clock.advance(MIN);
+    expect(f.world.mark).toBe(mark);
+    expect(f.app).toEqual([LOOK]);
+  });
+}
+
+test('the desktop list: an answer that came right after the compaction stays unread', async ($, on) => {
+  const f = fixture(on, { mark: 'idle', markAfter: 'unread' });
+  await compactIdle($, f);
+  await turn($, f.clock);
+  await f.clock.advance(MIN);
+  expect(f.world.mark).toBe('unread');
+  expect(f.app).not.toContain(MARK_READ);
+});
+
+test('the desktop list: an app that does not answer holds the compaction up for three seconds at most', async ($, on) => {
+  const f = fixture(on, { mark: 'idle', hangApp: true });
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await f.clock.advance(52 * MIN);
+  expect(f.commands).toEqual([]);
+  await f.clock.advance(3_000);
+  expect(f.commands.length).toBe(1);
+  await compactTurn($, f);
+  await f.clock.advance(MIN);
+  expect(stored(f)[0]?.outcome).toBe('compacted');
+  expect(f.app).toEqual([LOOK]);
+});
+
+test('the note reaches the summarizer as written, beside what another hook added to the label', { options: { noteHint: "Keep $& and $' too" } }, async ($, on) => {
+  const f = fixture(on);
+  await $.session.start(DESKTOP);
+  await turn($, f.clock);
+  await f.clock.advance(52 * MIN);
+  f.world.pending += ' Added by another hook.';
+  await compactTurn($, f);
+  expect(f.compactions[0]).toStartWith('This compaction ran automatically');
+  expect(f.compactions[0]).toEndWith("Keep $& and $' too Added by another hook.");
+  expect(stored(f)[0]?.outcome).toBe('compacted');
 });
 
 test('terminal: the direct call compacts, no command runs', async ($, on) => {
@@ -1342,7 +1452,7 @@ test('the desktop text command is answered locally', async ($, on) => {
   const f = fixture(on);
   await $.session.start(DESKTOP);
   const reply = await $.prompt.submit({ text: '/warm-compact status', origin: { kind: 'composer' } } as never);
-  expect((reply as { drop?: string }).drop).toContain('warm-compact 0.4.0');
+  expect((reply as { drop?: string }).drop).toContain('warm-compact 0.5.1');
   expect(f.submits).toEqual([]);
 });
 

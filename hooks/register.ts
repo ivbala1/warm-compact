@@ -1,5 +1,5 @@
 import type { EngineInterface, Register, SessionCompacted, SessionCompactResult, SessionRateLimit, Timer } from 'claude-code';
-import { cachePercent, clockTime, instructions, questionLine, questionNote, settings, t, tokens, type Config, type MessageKey } from './text.ts';
+import { cachePercent, clockTime, instructions, label, questionLine, questionNote, settings, t, tokens, type Config, type MessageKey } from './text.ts';
 
 // A one-hour prompt cache lapses an hour after the last request that read or
 // wrote it. The main loop's last model request starts the count; when the
@@ -7,7 +7,7 @@ import { cachePercent, clockTime, instructions, questionLine, questionNote, sett
 // mod compacts it while the cache is still warm, so the summary reads the
 // conversation at the cache price and the next return starts small.
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.1';
 const ARMED = { plugin: 'warm-compact', key: 'armed' } as const;
 const DRAWN = { plugin: 'warm-compact', key: 'drawn' } as const;
 const REQUEST = { plugin: 'warm-compact', key: 'request' } as const;
@@ -27,6 +27,11 @@ const GAP_TOKENS = 10_000;
 const LOST_MS = 2 * 60_000;
 // Why an attempt a newer turn got ahead of was dropped, as kept in the log.
 const TURN_FIRST = 'a turn ran first';
+// The compaction does not wait on an answer of the desktop app longer than this.
+const APP_MS = 3_000;
+// The app marks a session unread at the end of every command, /compact too, a moment
+// after the command settles: the mark is looked for this long after, then once more.
+const MARK_MS = [2_000, 8_000];
 
 // 'noted': a quiet exit that left the session without a timer, kept for diagnosis.
 type Outcome = 'compacted' | 'skipped' | 'failed' | 'noted';
@@ -55,8 +60,10 @@ type Compacting = {
   manual: boolean;
   // The last request the cache was refreshed by: the cutoff counts from it.
   since: number;
-  // The instructions this mod sent: they tell its own /compact from someone else's.
+  // The instructions to the summarizer, and the short line /compact shows in their
+  // place: either one tells this mod's own compaction from someone else's.
   note: string;
+  label: string;
   // The removed cards' questions the note carries.
   question?: string;
   // Set when the main loop sent a request or someone else compacted after the
@@ -464,6 +471,49 @@ function lateReason(c: Compacting, now: number): string | undefined {
   return !c.manual && now - c.since > cfg.cutoffMs ? 'late: the cache went cold while waiting' : undefined;
 }
 
+/** A tool of the desktop app's own on this session; undefined where there is none (a terminal, Remote Control), it fails or does not answer. */
+async function askApp($: EngineInterface, server: string, tool: string, args: Record<string, unknown> = {}): Promise<string | undefined> {
+  let timeout: Timer | undefined;
+  try {
+    const result = await Promise.race([
+      $.mcp.call(server, tool, { session_id: 'self', ...args }),
+      new Promise<undefined>(resolve => { timeout = $.clock.after(APP_MS, () => resolve(undefined)); }),
+    ]);
+    return result && !result.isError ? result.content.map(block => block.text ?? '').join('') : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    timeout?.cancel();
+  }
+}
+
+/** This session's mark in the desktop app's list: idle (read, nothing waits), unread, needs_input, working, failed. */
+async function appMark($: EngineInterface): Promise<unknown> {
+  try {
+    return JSON.parse((await askApp($, 'ccd_session_mgmt', 'get_session')) ?? '{}').state;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A session that was read stays read: the app marks it unread for the /compact turn, and one
+ * whose last answer ended on a question then shows as waiting for an answer again.
+ */
+async function keepRead($: EngineInterface, sessionId: string) {
+  for (const ms of MARK_MS) {
+    await new Promise<void>(resolve => { $.clock.after(ms, () => resolve()); });
+    const mark = await appMark($);
+    // A turn since the compaction: what it left unread is news.
+    if (working || lastRequestAt !== undefined || (await $.session.id()) !== sessionId) return;
+    // On its screen the app marks nothing: nothing is changed then.
+    if (mark !== 'unread' && mark !== 'needs_input') continue;
+    const answer = await askApp($, 'ccd_sidebar', 'set_unread', { unread: false });
+    await quiet($, `the app marked the session ${mark} for /compact: ${answer ?? 'no confirmation'}`, { sessionId });
+    return;
+  }
+}
+
 /** The timer's work: checks again that compacting is due and worth it, then compacts. */
 async function fire($: EngineInterface, token: number, sessionId: string, since: number, manual: boolean) {
   // A newer turn or timer that took over is not noted: it owns the timer now.
@@ -535,7 +585,7 @@ async function fire($: EngineInterface, token: number, sessionId: string, since:
   // Cards removed for this compaction: their questions go into the summary.
   const question = openQuestion;
   const note = instructions(cfg, clockTime(now), idleMinutes, manual, question);
-  const attempt: Compacting = { token, sessionId, startedAt: now, idleMinutes, tokensBefore: size, manual, since, note, question };
+  const attempt: Compacting = { token, sessionId, startedAt: now, idleMinutes, tokensBefore: size, manual, since, note, label: label(cfg, clockTime(now), idleMinutes, manual), question };
   compacting = attempt;
   timer = undefined;
   dueAt = undefined;
@@ -569,11 +619,18 @@ async function fire($: EngineInterface, token: number, sessionId: string, since:
         return;
       }
     }
+    const wasRead = (await appMark($)) === 'idle';
+    if (!ours() || token !== generation || working) {
+      if (ours()) compacting = undefined;
+      return;
+    }
     // An SDK session compacts inside a turn: run /compact as if typed. It is
     // queued until the session is idle; the compaction passes through this
-    // module's `session.compact` hook, which records it.
-    const output = await $.command.run({ command: 'compact', args: note });
+    // module's `session.compact` hook, which gives the summarizer the whole
+    // note in place of the label and records the compaction.
+    const output = await $.command.run({ command: 'compact', args: attempt.label });
     await finish($, attempt, undefined, `/compact ran without compacting: ${output.text ?? '(no output)'}`);
+    if (wasRead) await keepRead($, sessionId).catch(() => {});
   } catch (err) {
     if (isTurnInFlight(err)) {
       // Nothing failed: the session went on, and that turn's end arms the timer again.
@@ -1152,7 +1209,8 @@ export const register: Register = (on, options) => {
   on('session.compact', async ($, e, next) => {
     if (e.agentId !== undefined || e.trigger === 'precompute') return next(e);
     // Another hook may have added to the instructions on the way: the mod's text stays inside.
-    const attempt = compacting !== undefined && e.instructions?.includes(compacting.note) ? compacting : undefined;
+    const sent = e.instructions ?? '';
+    const attempt = compacting !== undefined && (sent.includes(compacting.note) || sent.includes(compacting.label)) ? compacting : undefined;
     if (attempt) {
       const reason = attempt.overtaken ?? lateReason(attempt, await $.clock.now().catch(() => attempt.startedAt));
       if (reason) {
@@ -1161,7 +1219,8 @@ export const register: Register = (on, options) => {
         return skipped;
       }
     }
-    const result = await next(e);
+    // Through /compact only the label came, as the session shows it: the summarizer gets the note.
+    const result = await next(attempt ? { ...e, instructions: sent.replace(attempt.label, () => attempt.note) } : e);
     if (attempt) {
       // This module's own /compact in an SDK session arrives here.
       await finish($, attempt, result).catch(() => {});

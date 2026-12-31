@@ -84,6 +84,8 @@ const MESSAGES = {
     outcomeSkipped: 'skipped',
     outcomeFailed: 'failed',
     outcomeNoted: 'noted',
+    label: 'warm-compact: automatic at {time}, {idle} min without a model request',
+    labelManual: 'warm-compact: by hand at {time}',
     instructions: 'This compaction ran automatically at {time}, after {idle} minutes without a model request, before the one-hour prompt cache expired. Open the summary by saying so. Write it as a note for continuing the work: the goal; what is done; what is left and the next step; files touched; decisions and permissions the user gave, with their reasons; rejected options, briefly, and why they were rejected; the exact paths, file names, commands, commits, identifiers and numbers needed to continue and verify the work, not rounded or paraphrased, leaving out intermediate and repeated ones; background processes, agents and waits still open; what was not verified; dates and deadlines.',
     instructionsManual: 'This compaction was started by hand with /warm-compact now at {time}. Open the summary by saying so. Write it as a note for continuing the work: the goal; what is done; what is left and the next step; files touched; decisions and permissions the user gave, with their reasons; rejected options, briefly, and why they were rejected; the exact paths, file names, commands, commits, identifiers and numbers needed to continue and verify the work, not rounded or paraphrased, leaving out intermediate and repeated ones; background processes, agents and waits still open; what was not verified; dates and deadlines.',
     openQuestion: 'The last turn ended on a question to the user, or several, never answered: the cards were removed for this compaction. Quote each word for word as an open question, with its header, every option with its description, and whether several answers are allowed; the user\'s next message may answer it: {question}',
@@ -134,6 +136,8 @@ const MESSAGES = {
     outcomeSkipped: 'пропущено',
     outcomeFailed: 'не удалось',
     outcomeNoted: 'отмечено',
+    label: 'warm-compact: автоматически в {time}, {idle} мин без запросов к модели',
+    labelManual: 'warm-compact: вручную в {time}',
     instructions: 'Это сжатие запущено автоматически в {time}, после {idle} минут без запросов к модели, до протухания часового промт-кэша. Начни резюме с этого. Пиши её как записку для продолжения работы: цель; что сделано; что осталось и следующий шаг; тронутые файлы; решения и разрешения пользователя с причинами; отвергнутые варианты, коротко, и почему от них отказались; точные пути, имена файлов, команды, коммиты, идентификаторы и числа, нужные для продолжения и проверки, без округления и пересказа, а промежуточные и повторы опускай; незавершённые фоновые процессы, агенты и ожидания; что не проверено; даты и сроки.',
     instructionsManual: 'Это сжатие запущено вручную командой /warm-compact now в {time}. Начни резюме с этого. Пиши её как записку для продолжения работы: цель; что сделано; что осталось и следующий шаг; тронутые файлы; решения и разрешения пользователя с причинами; отвергнутые варианты, коротко, и почему от них отказались; точные пути, имена файлов, команды, коммиты, идентификаторы и числа, нужные для продолжения и проверки, без округления и пересказа, а промежуточные и повторы опускай; незавершённые фоновые процессы, агенты и ожидания; что не проверено; даты и сроки.',
     openQuestion: 'Последний ход закончился вопросом пользователю (или несколькими), на который так и не ответили: карточки сняли ради этого сжатия. Приведи каждый дословно как открытый вопрос, с заголовком, всеми вариантами и их описаниями и пометкой, можно ли выбрать несколько; следующее сообщение пользователя может быть ответом на него: {question}',
@@ -167,6 +171,11 @@ export function cachePercent(usage: ModelUsage | undefined): number | undefined 
   if (!usage) return undefined;
   const input = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
   return input ? Math.floor((usage.cache_read_input_tokens * 100) / input) : undefined;
+}
+
+/** What /compact shows in the session in place of the note. */
+export function label(cfg: Config, time: string, idleMinutes: number, manual: boolean): string {
+  return t(cfg, manual ? 'labelManual' : 'label', { time, idle: idleMinutes });
 }
 
 /** The note to the summarizer; `question`: the questions of the cards removed for it, never answered. */

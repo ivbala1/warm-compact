@@ -37,8 +37,18 @@ skipped, which sessions count, what is kept.
   cache is warm; later than the cutoff it logs a skip
   (`late: the process ended before the timer fired`) instead of nothing.
 - **Two ways to compact.** In the desktop app (an SDK session) the direct call
-  is refused, so the mod runs `/compact` as a queued command. In a terminal it
+  is refused, so the mod runs `/compact` as a queued command. The session shows
+  it with a short label (`/compact warm-compact: automatic at 14:52, ...`); the
+  summarizer gets the full instructions in its place. In a terminal the mod
   calls the compaction directly.
+- **Read stays read.** The desktop app marks a session unread at the end of
+  every command it does not have on the screen, `/compact` too, and a session
+  whose last answer ended on a question then shows as waiting for an answer
+  again. The mod looks at the mark before compacting, and if the session was
+  read and turned unread by the compaction, marks it read again a few seconds
+  after. One that was unread or waiting for you already is left alone.
+  This needs the app's own session tools: a session run by the Remote Control
+  server has none, and its mark is left as it is.
 - **Your message wins.** If a turn runs or someone else compacts before the
   queued `/compact` starts, the mod drops its compaction: the cache is warm
   again or the context is small already.
@@ -103,9 +113,15 @@ What follows from this:
 Each summary the mod produces is also saved as a Markdown file under
 `~/.claude/plugins/data/warm-compact/summaries/` (or under
 `$CLAUDE_CONFIG_DIR` when it is set), named by time and session id. The log
-line names the file. Use it to check what the compaction kept, to add what it
-missed, or to hand the note to another session. The files stay on your
-machine with no time limit: the mod never deletes them. A summary takes
+line names the file.
+
+Claude can preserve recent messages verbatim after the summary in the
+conversation. The Markdown file contains only the summary. For example, it may
+list a report as the next step while the following message already contains
+the report. When checking for lost information or handing work to a new
+session, read the summary together with those messages.
+
+The mod keeps the files on your machine indefinitely. A summary takes
 10-30 KB, so even daily compactions add only some megabytes a year; delete
 old files by hand if you like. The first line of each file is an HTML comment
 with the session, time and sizes. If the file cannot be written within five
@@ -134,7 +150,8 @@ tool of the turn still running, or the turn could not be ended). With a context 
 request seen since the module loaded, a reload that found no timer to pick
 up, and a timer that never fired (seen at the next turn: a plugin reload can
 drop it). A context that reads under `minTokens` while the last request read
-more is noted too. These go to the store alone, with no line in the
+more is noted too, and so is a mark of the desktop app cleared after the
+compaction. These go to the store alone, with no line in the
 transcript; the same one is kept once until a timer is armed again, and not
 twice in a row for a session. The expected exits are not recorded: a context
 under `minTokens`, the mod off in the session.

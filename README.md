@@ -81,6 +81,10 @@ with their reasons. Your own `noteHint` is added to the request. The files are
 in `~/.claude/plugins/data/warm-compact/summaries/`, stay on your machine and
 are never deleted by the mod ([more](docs/how-it-works.md#summary-files)).
 
+Claude may keep the latest messages separately in the conversation. The
+saved file contains only the summary. Before handing it to another session,
+check the last few messages for work already done or questions already answered.
+
 ## Commands
 
 | Command | Effect |
